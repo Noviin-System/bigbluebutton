@@ -14,6 +14,7 @@ This directory maintains custom configuration overrides for BigBlueButton 3.0.x 
 | `config/turnserver.conf` | `/etc/turnserver.conf` | `/etc/turnserver.conf` | Coturn server daemon configuration |
 | `config/turn-stun-servers.xml` | `/etc/bigbluebutton/turn-stun-servers.xml` | `/usr/share/bbb-web/WEB-INF/classes/spring/turn-stun-servers.xml` | STUN/TURN bindings for Spring/bbb-web |
 | `config/recording/presentation.yml` | `/etc/bigbluebutton/recording/presentation.yml` | `/usr/local/bigbluebutton/core/scripts/presentation.yml` | Recording video resolution and MP4 format |
+| `bigbluebutton-html5\private\config\settings.yml` | `/etc/bigbluebutton/bbb-html5.yml` | increase maxNumberOfAnnotations from 300(default) to 800
 
 ### Key System Directories Reference
 - **Recordings Output Directory:** `/var/bigbluebutton/published/presentation/` (Target path where processed recordings are published and served).

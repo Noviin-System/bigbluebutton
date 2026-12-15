@@ -1,0 +1,25 @@
+# ==============================================================================
+# Override Target: /etc/bigbluebutton/bbb-html5.yml
+# Replaces Default: ?maybe:bigbluebutton-html5\private\config\settings.yml
+# Applied via:      bbb-conf --restart
+# ==============================================================================
+
+public:
+  kurento:
+    wsUrl: wss://__DOMAIN__/bbb-webrtc-sfu
+    screenshare:
+      constraints:
+        video:
+          frameRate:
+            ideal: 2
+            max: 5
+          width:
+            max: 1280
+          height:
+            max: 720
+  pads:
+    url: https://__DOMAIN__/pad
+# BEGIN ANSIBLE MANAGED BLOCK WHITEBOARD
+whiteboard:
+  maxNumberOfAnnotations: 800
+# END ANSIBLE MANAGED BLOCK WHITEBOARD
