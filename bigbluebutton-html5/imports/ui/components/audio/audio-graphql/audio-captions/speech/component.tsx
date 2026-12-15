@@ -19,6 +19,8 @@ import {
 } from './service';
 import logger from '/imports/startup/client/logger';
 import AudioManager from '/imports/ui/services/audio-manager';
+import MediaStreamUtils from '/imports/utils/media-stream-utils';
+import browserInfo from '/imports/utils/browserInfo';
 import useCurrentUser from '/imports/ui/core/hooks/useCurrentUser';
 import {
   isWebSpeechApi,
@@ -51,14 +53,28 @@ interface AudioCaptionsSpeechProps {
   locale: string;
   connected: boolean;
   muted: boolean;
+  inputStream: MediaStream | null;
 }
 const speechHasStarted = {
   started: false,
+};
+
+// Without a track the browser transcribes its own default microphone, which is not
+// necessarily the one in use in the meeting
+const getInputTrack = (stream: MediaStream | null): MediaStreamTrack | null => {
+  // Edge accepts a track in start(), but then transcribes next to nothing
+  if (browserInfo.isEdge) return null;
+
+  const track = stream?.getAudioTracks()[0];
+
+  // start() rejects a muted track just like an ended one
+  return track?.readyState === 'live' && !track.muted ? track : null;
 };
 const AudioCaptionsSpeech: React.FC<AudioCaptionsSpeechProps> = ({
   locale,
   connected,
   muted,
+  inputStream,
 }) => {
   const resultRef = useRef({
     id: generateId(),
@@ -68,8 +84,16 @@ const AudioCaptionsSpeech: React.FC<AudioCaptionsSpeechProps> = ({
   });
 
   const localeRef = useRef(locale);
+  // start() also runs from handlers and timers set up in earlier renders
+  const inputStreamRef = useRef(inputStream);
+  inputStreamRef.current = inputStream;
 
   const speechRecognitionRef = useRef<ReturnType<typeof SpeechRecognitionAPI>>(null);
+  const trackRef = useRef<MediaStreamTrack | null>(null);
+  const trackIdRef = useRef('');
+  const hadTrackRef = useRef(false);
+  const defaultDeviceLoggedRef = useRef(false);
+  const restartTimeoutRef = useRef<ReturnType<typeof setTimeout>>();
   const prevIdRef = useRef('');
   const prevTranscriptRef = useRef('');
   const [setSpeechLocaleMutation] = useMutation(SET_SPEECH_LOCALE);
@@ -95,6 +119,15 @@ const AudioCaptionsSpeech: React.FC<AudioCaptionsSpeechProps> = ({
     }
   };
 
+  const createSpeechRecognition = () => {
+    const speechRecognition = new SpeechRecognitionAPI();
+
+    speechRecognition.continuous = true;
+    speechRecognition.interimResults = true;
+
+    return speechRecognition;
+  };
+
   const initSpeechRecognition = () => {
     if (!isAudioTranscriptionEnabled) return null;
 
@@ -106,10 +139,7 @@ const AudioCaptionsSpeech: React.FC<AudioCaptionsSpeechProps> = ({
     if (!hasSpeechRecognitionSupport()) return null;
 
     setSpeechVoices();
-    const speechRecognition = new SpeechRecognitionAPI();
-
-    speechRecognition.continuous = true;
-    speechRecognition.interimResults = true;
+    const speechRecognition = createSpeechRecognition();
 
     if (fixedLocaleResult || localeAsDefaultSelected()) {
       setUserLocaleProperty(getLocale(), setUserSpeechLocale);
@@ -163,7 +193,15 @@ const AudioCaptionsSpeech: React.FC<AudioCaptionsSpeechProps> = ({
   const transcriptUpdate = debounce(captionSubmitText, THROTTLE_TIMEOUT);
 
   const updateFinalTranscript = (id: string, transcript: string, locale: string) => {
+    // The final result follows the last interim one within the debounce delay: a pending
+    // interim update would be sent after the final one and shorten the caption again
+    transcriptUpdate.cancel();
     captionSubmitText(id, transcript, locale, true);
+  };
+
+  const releaseTrack = () => {
+    trackRef.current?.stop();
+    trackRef.current = null;
   };
 
   const onEnd = useCallback(() => {
@@ -172,12 +210,13 @@ const AudioCaptionsSpeech: React.FC<AudioCaptionsSpeechProps> = ({
     }, 'Captions speech recognition ended by browser');
 
     speechHasStarted.started = false;
-    if (!mutedRef.current) {
+    releaseTrack();
+    if (connectedRef.current && !mutedRef.current) {
       logger.debug("Speech recognition ended by browser, but we're not muted. Restart it");
       const timeSinceLastStart = new Date().getTime() - lastStartedAt.current;
       if (timeSinceLastStart < 1000) {
-        setTimeout(() => {
-          start(localeRef.current);
+        restartTimeoutRef.current = setTimeout(() => {
+          if (connectedRef.current && !mutedRef.current) start(localeRef.current);
         }, 1000 - timeSinceLastStart);
       } else {
         start(localeRef.current);
@@ -185,7 +224,7 @@ const AudioCaptionsSpeech: React.FC<AudioCaptionsSpeechProps> = ({
     }
   }, []);
   const onError = useCallback((event: SpeechRecognitionErrorEvent) => {
-    if (isLocaleChangeRef.current && event.error === 'aborted') return;
+    if (isRestartRef.current && event.error === 'aborted') return;
 
     // This error 'no-speech' is expected because speech recognition is set to automatically
     // restart whenever the browser stops it — tipically due to silence timeout. As a result,
@@ -254,6 +293,18 @@ const AudioCaptionsSpeech: React.FC<AudioCaptionsSpeechProps> = ({
     }
   }, [localeRef]);
 
+  const bindHandlers = () => {
+    speechRecognitionRef.current.onend = () => onEnd();
+    speechRecognitionRef.current.onerror = (event: SpeechRecognitionErrorEvent) => onError(event);
+    speechRecognitionRef.current.onresult = (event: SpeechRecognitionEvent) => onResult(event);
+  };
+
+  const unbindHandlers = () => {
+    speechRecognitionRef.current.onend = null;
+    speechRecognitionRef.current.onerror = null;
+    speechRecognitionRef.current.onresult = null;
+  };
+
   const start = (settedLocale: string) => {
     if (speechRecognitionRef.current && isLocaleValid(settedLocale)) {
       logger.debug('Starting browser speech recognition for locale: ', settedLocale);
@@ -269,12 +320,59 @@ const AudioCaptionsSpeech: React.FC<AudioCaptionsSpeechProps> = ({
       }
 
       lastStartedAt.current = new Date().getTime();
+      const track = getInputTrack(inputStreamRef.current);
+      // A clone, as Chrome never ends a session whose track is stopped while it starts
+      let clone = track ? track.clone() : null;
       try {
         resultRef.current.id = generateId();
-        speechRecognitionRef.current.start();
+        if (clone) {
+          clone.enabled = true;
+          try {
+            // Browsers without MediaStreamTrack support in start() ignore the argument
+            speechRecognitionRef.current.start(clone);
+            hadTrackRef.current = true;
+            defaultDeviceLoggedRef.current = false;
+          } catch (error) {
+            clone.stop();
+            clone = null;
+            // Not about the track, e.g. the previous session is still ending
+            if (getInputTrack(inputStreamRef.current)) throw error;
+          }
+        }
+        if (!clone) {
+          // Once an instance had a track, Chrome goes on using that track for a start()
+          // without one, and never starts if it has ended: the default device needs an
+          // instance of its own
+          if (hadTrackRef.current) {
+            unbindHandlers();
+            speechRecognitionRef.current.abort();
+            speechRecognitionRef.current = createSpeechRecognition();
+            speechRecognitionRef.current.lang = settedLocale;
+            bindHandlers();
+            hadTrackRef.current = false;
+          }
+          speechRecognitionRef.current.start();
+          // Not on every restart, the browser ends an idle session every few seconds
+          if (!defaultDeviceLoggedRef.current) {
+            const inputTrack = inputStreamRef.current?.getAudioTracks()[0];
+            logger.info({
+              logCode: 'captions_speech_recognition_default_device',
+              extraInfo: {
+                inputStream: MediaStreamUtils.getMediaStreamLogData(inputStreamRef.current),
+                trackReadyState: inputTrack?.readyState,
+                trackMuted: inputTrack?.muted,
+              },
+            }, 'Captions speech recognition started on the browser default microphone');
+            defaultDeviceLoggedRef.current = true;
+          }
+        }
+        releaseTrack();
+        trackRef.current = clone;
+        trackIdRef.current = clone && track ? track.id : '';
         speechHasStarted.started = true;
-        isLocaleChangeRef.current = false;
+        isRestartRef.current = false;
       } catch (event: unknown) {
+        clone?.stop();
         onError(event as SpeechRecognitionErrorEvent);
       }
     }
@@ -282,19 +380,30 @@ const AudioCaptionsSpeech: React.FC<AudioCaptionsSpeechProps> = ({
 
   useEffect(() => {
     speechRecognitionRef.current = initSpeechRecognition();
+
+    return () => {
+      clearTimeout(restartTimeoutRef.current);
+      transcriptUpdate.cancel();
+
+      if (speechRecognitionRef.current) {
+        unbindHandlers();
+        stop();
+        speechRecognitionRef.current.abort();
+      }
+
+      speechHasStarted.started = false;
+      releaseTrack();
+    };
   }, []);
 
   useEffect(() => {
-    if (speechRecognitionRef.current) {
-      speechRecognitionRef.current.onend = () => onEnd();
-      speechRecognitionRef.current.onerror = (event: SpeechRecognitionErrorEvent) => onError(event);
-      speechRecognitionRef.current.onresult = (event: SpeechRecognitionEvent) => onResult(event);
-    }
+    if (speechRecognitionRef.current) bindHandlers();
   }, [speechRecognitionRef.current]);
 
-  const connectedRef = useRef(connected);
-  const mutedRef = useRef(muted);
-  const isLocaleChangeRef = useRef(false);
+  // Not the current values, so that mounting with audio already unmuted starts the recognition
+  const connectedRef = useRef(false);
+  const mutedRef = useRef(true);
+  const isRestartRef = useRef(false);
   const lastStartedAt = useRef<number>(0);
 
   useEffect(() => {
@@ -312,7 +421,7 @@ const AudioCaptionsSpeech: React.FC<AudioCaptionsSpeechProps> = ({
 
       // Locale changed
       if (connectedRef.current && connected) {
-        isLocaleChangeRef.current = true;
+        isRestartRef.current = true;
         stop();
         localeRef.current = locale;
       }
@@ -340,6 +449,22 @@ const AudioCaptionsSpeech: React.FC<AudioCaptionsSpeechProps> = ({
     }
   }, [connected, muted, locale]);
 
+  useEffect(() => {
+    const track = getInputTrack(inputStream);
+
+    // Microphone changed while transcribing, onEnd restarts on the current one
+    if (speechHasStarted.started && (track?.id ?? '') !== trackIdRef.current) {
+      logger.debug({
+        logCode: 'captions_speech_recognition_input_changed',
+        extraInfo: {
+          inputStream: MediaStreamUtils.getMediaStreamLogData(inputStream),
+        },
+      }, 'Captions speech recognition restarting on the changed input stream');
+      isRestartRef.current = true;
+      stop();
+    }
+  }, [inputStream]);
+
   return null;
 };
 
@@ -348,6 +473,8 @@ const AudioCaptionsSpeechContainer: React.FC = () => {
   // @ts-ignore
   const isMuted = useReactiveVar(AudioManager._isMuted.value) as boolean;
   const isConnected = useIsAudioConnected();
+  // @ts-ignore
+  const inputStream = useReactiveVar(AudioManager._inputStream) as MediaStream | null;
 
   const {
     data: currentUser,
@@ -365,6 +492,7 @@ const AudioCaptionsSpeechContainer: React.FC = () => {
       locale={currentUser.speechLocale ?? ''}
       connected={isConnected}
       muted={isMuted}
+      inputStream={inputStream}
     />
   );
 };

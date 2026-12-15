@@ -838,6 +838,12 @@ public class MeetingService implements MessageListener {
     return m.getDisabledFeatures().contains("presentation");
   }
 
+  public boolean isMeetingWithDisabledFeature(String meetingId, String feature) {
+    // A feature counts as disabled unless the exact meeting is known and allows it.
+    Meeting m = meetingId == null ? null : meetings.get(meetingId);
+    return m == null || m.getDisabledFeatures().contains(feature);
+  }
+
   public String getRecordings2x(List<String> idList, List<String> states, Map<String, String> metadataFilters, String offset, String limit) {
     Pageable pageable = null;
     int o = -1;
@@ -1209,7 +1215,14 @@ public class MeetingService implements MessageListener {
 
         if (! StringUtils.isEmpty(m.getMeetingEndedCallbackURL())) {
           String meetingEndedCallbackURL = m.getMeetingEndedCallbackURL();
-          callbackUrlService.handleMessage(new MeetingEndedEvent(m.getInternalId(), m.getExternalId(), m.getName(), meetingEndedCallbackURL));
+          try {
+            meetingEndedCallbackURL = new URIBuilder(new URI(meetingEndedCallbackURL))
+              .addParameter("recordingmarks", m.haveRecordingMarks() ? "true" : "false")
+              .addParameter("meetingID", m.getExternalId()).build().toURL().toString();
+            callbackUrlService.handleMessage(new MeetingEndedEvent(m.getInternalId(), m.getExternalId(), m.getName(), meetingEndedCallbackURL));
+          } catch (Exception e) {
+            log.error("Error in callback url={}", meetingEndedCallbackURL, e);
+          }
         }
       }
 
@@ -1524,7 +1537,13 @@ public class MeetingService implements MessageListener {
       }
     };
 
-    runExec.execute(task);
+    runExec.execute(() -> {
+      try {
+        task.run();
+      } catch (Exception e) {
+        log.error("Unexpected exception while processing {}", message.getClass().getSimpleName(), e);
+      }
+    });
   }
 
   public void processGuestPolicyChanged(GuestPolicyChanged msg) {

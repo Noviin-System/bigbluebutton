@@ -26,7 +26,6 @@ import groovy.xml.XmlSlurper
 import org.apache.commons.codec.binary.Base64
 import org.apache.commons.codec.digest.DigestUtils
 import org.apache.commons.io.FilenameUtils
-import org.apache.commons.lang3.RandomStringUtils
 import org.apache.commons.lang3.StringUtils
 import org.bigbluebutton.api.*
 import org.bigbluebutton.api.domain.GuestPolicy
@@ -45,7 +44,6 @@ import org.bigbluebutton.web.services.turn.RemoteIceCandidate
 import org.bigbluebutton.web.services.turn.StunServer
 import org.bigbluebutton.web.services.turn.StunTurnService
 import org.bigbluebutton.web.services.turn.TurnEntry
-import org.codehaus.groovy.util.ListHashMap
 import org.json.JSONArray
 
 import jakarta.servlet.ServletRequest
@@ -699,7 +697,7 @@ class ApiController {
       } catch (Exception ignored) {}
     }
 
-    String sessionToken = RandomStringUtils.randomAlphanumeric(16).toLowerCase()
+    String sessionToken = Util.randomAlphanumeric(16).toLowerCase()
     log.debug "Session token: " + sessionToken
 
     UserSession us = new UserSession();
@@ -1386,7 +1384,7 @@ class ApiController {
         String method = 'join'
         String externalMeetingId = validationService.encodeString(meeting.getExternalId())
         String fullName = validationService.encodeString(us.fullname)
-        ListHashMap<String, String> queryParameters = new ListHashMap<>();
+        LinkedHashMap<String, String> queryParameters = new LinkedHashMap<>();
         queryParameters.put("fullName", fullName);
         queryParameters.put("meetingID", externalMeetingId);
         queryParameters.put("role", us.role.equals(ROLE_MODERATOR) ? ROLE_MODERATOR : ROLE_ATTENDEE);
@@ -1566,6 +1564,12 @@ class ApiController {
     }
   }
 
+  // The original-file download setting also governs a download requested by a
+  // document in create/insertDocument.
+  private static boolean documentDownloadable(Meeting conf, boolean requested) {
+    return requested && !conf.getDisabledFeatures().contains("downloadPresentationOriginalFile")
+  }
+
   private uploadDocuments(xmlModules, conf, isFromInsertAPI) {
     if (conf.getDisabledFeatures().contains("presentation")) {
       log.warn("Presentation feature is disabled.")
@@ -1723,7 +1727,11 @@ class ApiController {
           isRemovable = java.lang.Boolean.parseBoolean(document.@removable.toString());
         }
         if (!StringUtils.isEmpty(document.@downloadable.toString())) {
-          isDownloadable = java.lang.Boolean.parseBoolean(document.@downloadable.toString());
+          boolean downloadRequested = java.lang.Boolean.parseBoolean(document.@downloadable.toString())
+          isDownloadable = documentDownloadable(conf, downloadRequested)
+          if (downloadRequested && !isDownloadable) {
+            log.warn "Ignoring downloadable=true: downloadPresentationOriginalFile is disabled for meeting ${conf.getInternalId()}"
+          }
         }
         // The array has already been processed to let the first be the current. (This way it is
         // ensured that only one document is current)
